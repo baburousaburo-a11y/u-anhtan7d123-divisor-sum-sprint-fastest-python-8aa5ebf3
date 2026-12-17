@@ -1,156 +1,179 @@
+"""Divisor-sum sprint entry.
+
+Strategy, in order of how often each stage decides a number:
+a primorial gcd screens out every prime factor under a thousand
+in one C call, a size-tiered deterministic Miller-Rabin test
+settles primality exactly below 2**64, and Brent's variant of
+Pollard rho splits whatever composite is left.  Sigma then falls
+out of the prime exponents multiplicatively.
+"""
+
 import os
-from math import gcd, isqrt
+from math import gcd, isqrt, prod
 
-# Small primes by sieve; their product lets one C-level gcd decide
-# whether any of them divides n, instead of ~168 Python modulos.
-def _primes(limit=1000):
-    sieve = bytearray(b"\x01") * (limit + 1)
-    sieve[0:2] = b"\x00\x00"
-    for i in range(2, isqrt(limit) + 1):
-        if sieve[i]:
-            sieve[i * i :: i] = b"\x00" * ((limit - i * i) // i + 1)
-    return [i for i in range(limit + 1) if sieve[i]]
 
-SMALL = _primes()
-PRIMORIAL = 1
-for _p in SMALL:
-    PRIMORIAL *= _p
+def _sieve(bound=997):
+    flags = bytearray(b"\x01") * (bound + 1)
+    flags[0] = flags[1] = 0
+    for cand in range(2, isqrt(bound) + 1):
+        if flags[cand]:
+            step = cand
+            start = cand * cand
+            flags[start::step] = bytes((bound - start) // step + 1)
+    return [value for value, keep in enumerate(flags) if keep]
 
-# Deterministic Miller-Rabin bases for every integer below 2^64.
-BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
-def is_prime(n):
-    # Callers have stripped prime factors below 1000 first.
-    if n < 2:
+TRIAL_PRIMES = _sieve()
+TRIAL_PRODUCT = prod(TRIAL_PRIMES)
+
+# Sinclair's seven bases: exact for every integer below 2**64.
+WIDE_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+
+
+def _mr_passes(value, base, odd_part, halvings):
+    residue = pow(base, odd_part, value)
+    if residue == 1 or residue == value - 1:
+        return True
+    for _ in range(halvings - 1):
+        residue = residue * residue % value
+        if residue == value - 1:
+            return True
+    return False
+
+
+def prime_p(value):
+    """Exact primality; small factors are already stripped."""
+    if value < 2:
         return False
-    if n % 2 == 0:
-        return n == 2
-    d = n - 1
-    s = (d & -d).bit_length() - 1
-    d >>= s
-    # Fewer bases decide smaller ranges exactly.
-    if n < 4294967296:
-        bases = (2, 7, 61)
-    elif n < 341550071728321:
-        bases = (2, 3, 5, 7, 11, 13, 17)
+    if value % 2 == 0:
+        return value == 2
+    odd_part = value - 1
+    halvings = (odd_part & -odd_part).bit_length() - 1
+    odd_part >>= halvings
+    if value < 1 << 32:
+        witnesses = (2, 7, 61)
+    elif value < 341550071728321:
+        witnesses = (2, 3, 5, 7, 11, 13, 17)
     else:
-        bases = BASES
-    for a in bases:
-        a %= n
-        if a == 0:
-            continue
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
-        for _ in range(s - 1):
-            x = x * x % n
-            if x == n - 1:
-                break
-        else:
+        witnesses = WIDE_BASES
+    for witness in witnesses:
+        reduced = witness % value
+        if reduced and not _mr_passes(value, reduced, odd_part, halvings):
             return False
     return True
 
-def pollard(n):
-    # Brent's cycle search; retry with a new constant if a cycle
-    # closes without revealing a factor.
-    if n % 2 == 0:
-        return 2
-    if n % 3 == 0:
+
+def _rho_split(value):
+    """One nontrivial factor of an odd composite, Brent style."""
+    if value % 3 == 0:
         return 3
-    c = 1
+    increment = 1
     while True:
-        y, r, q, g = 2, 1, 1, 1
-        m = 256
-        while g == 1:
-            x = y
-            for _ in range(r):
-                y = (y * y + c) % n
-            k = 0
-            while k < r and g == 1:
-                ys = y
-                for _ in range(min(m, r - k)):
-                    y = (y * y + c) % n
-                    q = q * abs(x - y) % n
-                g = gcd(q, n)
-                k += m
-            r <<= 1
-        if g == n:
-            g = 1
-            while g == 1:
-                ys = (ys * ys + c) % n
-                g = gcd(abs(x - ys), n)
-        if g != n:
-            return g
-        c += 1
+        walker = 2
+        span = 1
+        product = 1
+        found = 1
+        anchor = walker
+        saved = walker
+        while found == 1:
+            anchor = walker
+            for _ in range(span):
+                walker = (walker * walker + increment) % value
+            offset = 0
+            while offset < span and found == 1:
+                saved = walker
+                batch = min(256, span - offset)
+                for _ in range(batch):
+                    walker = (walker * walker + increment) % value
+                    product = product * abs(anchor - walker) % value
+                found = gcd(product, value)
+                offset += batch
+            span <<= 1
+        if found == value:
+            found = 1
+            while found == 1:
+                saved = (saved * saved + increment) % value
+                found = gcd(abs(anchor - saved), value)
+        if found != value:
+            return found
+        increment += 1
 
-def factor(n, out):
-    if n == 1:
-        return
-    if is_prime(n):
-        out[n] = out.get(n, 0) + 1
-        return
-    # Perfect squares: split the root, keeping prime squares
-    # away from Pollard rho.
-    r = isqrt(n)
-    if r * r == n:
-        sub = {}
-        factor(r, sub)
-        for p, e in sub.items():
-            out[p] = out.get(p, 0) + 2 * e
-        return
-    d = pollard(n)
-    factor(d, out)
-    factor(n // d, out)
 
-_cache = {}
+def _collect(value, exponents, weight=1):
+    """Add value's prime factorisation into exponents, weighted."""
+    if value == 1:
+        return
+    if prime_p(value):
+        exponents[value] = exponents.get(value, 0) + weight
+        return
+    root = isqrt(value)
+    if root * root == value:
+        _collect(root, exponents, weight * 2)
+        return
+    piece = _rho_split(value)
+    _collect(piece, exponents, weight)
+    _collect(value // piece, exponents, weight)
 
-def sigma(x):
-    hit = _cache.get(x)
-    if hit is not None:
-        return hit
-    n = x
-    factors = {}
-    if gcd(n, PRIMORIAL) != 1:
-        for p in SMALL:
-            if p * p > n:
+
+_MEMO = {}
+
+
+def sigma_of(number):
+    cached = _MEMO.get(number)
+    if cached is not None:
+        return cached
+    rest = number
+    exponents = {}
+    if gcd(rest, TRIAL_PRODUCT) != 1:
+        for prime in TRIAL_PRIMES:
+            if prime * prime > rest:
                 break
-            while n % p == 0:
-                factors[p] = factors.get(p, 0) + 1
-                n //= p
-            if n == 1:
+            tally = 0
+            while rest % prime == 0:
+                rest //= prime
+                tally += 1
+            if tally:
+                exponents[prime] = tally
+            if rest == 1:
                 break
-    if n > 1:
-        factor(n, factors)
-    total = 1
-    for p, e in factors.items():
-        total *= (pow(p, e + 1) - 1) // (p - 1)
-    _cache[x] = total
-    return total
+    if rest > 1:
+        _collect(rest, exponents)
+    answer = 1
+    for prime, exponent in exponents.items():
+        answer *= (pow(prime, exponent + 1) - 1) // (prime - 1)
+    _MEMO[number] = answer
+    return answer
 
-def solve(data):
-    nums = list(map(int, data.split()))
-    if not nums:
+
+def render(payload):
+    fields = payload.split()
+    if not fields:
         return ""
-    count = nums[0]
-    values = nums[1:1 + count]
-    return "\n".join(str(sigma(v)) for v in values) + "\n"
+    wanted = int(fields[0])
+    chosen = fields[1:1 + wanted]
+    lines = [str(sigma_of(int(field))) for field in chosen]
+    return "\n".join(lines) + "\n"
 
-def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = []
-    if os.path.isdir(in_dir):
-        names = [f for f in os.listdir(in_dir) if f.endswith(".in")]
-    if names:
-        name = sorted(names)[0]
-        with open(os.path.join(in_dir, name), "rb") as fh:
-            data = fh.read()
-        os.makedirs(out_dir, exist_ok=True)
-        with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as fh:
-            fh.write(solve(data))
-    else:
+
+def run():
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    listing = []
+    if os.path.isdir(input_dir):
+        listing = [name for name in os.listdir(input_dir)
+                   if name.endswith(".in")]
+    if not listing:
         import sys
-        sys.stdout.write(solve(sys.stdin.buffer.read()))
+        sys.stdout.write(render(sys.stdin.buffer.read()))
+        return
+    case_name = sorted(listing)[0]
+    with open(os.path.join(input_dir, case_name), "rb") as handle:
+        payload = handle.read()
+    os.makedirs(output_dir, exist_ok=True)
+    target = os.path.join(output_dir, case_name[:-3] + ".out")
+    with open(target, "w") as handle:
+        handle.write(render(payload))
+
 
 if __name__ == "__main__":
-    main()
+    run()
